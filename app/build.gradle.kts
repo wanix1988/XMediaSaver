@@ -14,8 +14,8 @@ android {
         applicationId = "com.wenix.xmediasaver"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "1.3.3"
+        versionCode = 8
+        versionName = "1.3.4"
     }
 
     // 签名信息从 keystore.properties（已 gitignore，仅本机）读取，

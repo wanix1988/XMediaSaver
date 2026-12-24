@@ -223,17 +223,30 @@ class MediaDownloader(
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(mp4.absolutePath)
-            val durationUs = retriever.extractMetadata(
+            val durationMs = retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_DURATION,
-            )?.toLongOrNull()?.times(1000) ?: 0L
+            )?.toLongOrNull() ?: 0L
+            val durationUs = durationMs * 1000L
             val width = retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH,
             )?.toIntOrNull() ?: 0
             val height = retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT,
             )?.toIntOrNull() ?: 0
+            android.util.Log.d(
+                "XMediaResolver",
+                "encodeGif: file=${mp4.name} size=${mp4.length()} durMs=$durationMs " +
+                    "w=$width h=$height",
+            )
             if (durationUs <= 0L || width <= 0 || height <= 0) {
-                error("无法解码 GIF 动图视频")
+                // 元数据提取失败的兜底：逐帧拉取并用首帧尺寸
+                val probe = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (probe != null && probe.width > 0 && probe.height > 0) {
+                    encodeGifFromFrames(retriever, out, widthHint = 0, heightHint = 0)
+                    return@withContext
+                }
+                probe?.recycle()
+                error("无法解码 GIF 动图视频（时长=${durationMs}ms 宽=${width} 高=${height}）")
             }
 
             val scale = minOf(1.0, 480.0 / maxOf(width, height).toDouble())
@@ -248,8 +261,10 @@ class MediaDownloader(
 
             repeat(targetFrameCount) { index ->
                 coroutineContext.ensureActive()
-                val frame = retriever.getFrameAtTime(index * intervalUs)
-                    ?: return@repeat
+                val frame = retriever.getFrameAtTime(
+                    index * intervalUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST,
+                ) ?: return@repeat
                 val scaled = if (scaledWidth == width && scaledHeight == height) {
                     frame
                 } else {
@@ -266,6 +281,61 @@ class MediaDownloader(
         } finally {
             retriever.release()
         }
+    }
+
+    /**
+     * 元数据缺失时的兜底路径：拉取一个「同步帧窗口」的帧序列，
+     * 没有可用帧时回退为单帧 GIF（静态图）。
+     */
+    private fun encodeGifFromFrames(
+        retriever: MediaMetadataRetriever,
+        out: OutputStream,
+        @Suppress("UNUSED_PARAMETER") widthHint: Int,
+        @Suppress("UNUSED_PARAMETER") heightHint: Int,
+    ) {
+        val probe = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: throw IllegalStateException("GIF 动图没有可解码的视频帧")
+        val width = probe.width
+        val height = probe.height
+        val scale = minOf(1.0, 480.0 / maxOf(width, height).toDouble())
+        val scaledWidth = maxOf(1, (width * scale).toInt())
+        val scaledHeight = maxOf(1, (height * scale).toInt())
+        val encoder = GifWriter(out)
+        encoder.start(scaledWidth, scaledHeight)
+
+        var frameCount = 0
+        // 没有时长信息：按 100ms 间隔尝试拉帧，最多 3 秒内容量
+        var timeUs = 0L
+        while (timeUs <= 3_000_000L) {
+            val frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+            if (frame == null) break
+            val scaled = if (scaledWidth == width && scaledHeight == height) {
+                frame
+            } else {
+                android.graphics.Bitmap.createScaledBitmap(frame, scaledWidth, scaledHeight, true)
+                    .also { if (it !== frame) frame.recycle() }
+            }
+            encoder.addFrame(scaled, 100)
+            frameCount++
+            if (scaled !== frame) scaled.recycle() else frame.recycle()
+            timeUs += 100_000L
+        }
+        if (frameCount == 0) {
+            // 连 OPTION_CLOSEST 都拉不出后续帧：至少把首帧写成单帧 GIF
+            val scaledProbe = if (scaledWidth == width && scaledHeight == height) {
+                probe
+            } else {
+                android.graphics.Bitmap.createScaledBitmap(probe, scaledWidth, scaledHeight, true)
+                    .also { if (it !== probe) probe.recycle() }
+            }
+            encoder.addFrame(scaledProbe, 100)
+            frameCount = 1
+            if (scaledProbe !== probe) scaledProbe.recycle() else probe.recycle()
+        } else {
+            probe.recycle()
+        }
+        android.util.Log.d("XMediaResolver", "encodeGifFromFrames: $frameCount frames ${width}x$height")
+        encoder.finish()
     }
 
     private fun findExisting(
