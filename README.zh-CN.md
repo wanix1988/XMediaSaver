@@ -138,13 +138,15 @@ APK，并以标签 `v<版本号>` 发布，附件名为 `XMediaSaver-<版本号>
 ## 安装到手机
 
 ```bash
-adb install -r XMediaSaver-v1.3.0-release.apk
+adb install -r XMediaSaver-1.3.3-release.apk
 ```
 
 ## 版本历史
 
 | 版本 | 说明 |
 |---|---|
+| 1.3.3 | 修复 GIF 动图编码兼容性，提升 GIF 下载成功率 |
+| 1.3.2 | 增加 X GIF 动图下载并保存为 GIF 图片 |
 | 1.3.0 | 纯文本推文支持；每条推文导出 txt 存档；修复早期短推文 ID 被拒问题 |
 | 1.2.0 | 文件名以推文/文章标题开头 |
 | 1.1.0 | R8 压缩 release；历史点击打开文件；标题栏遮挡修复；文章 PDF 排版重写 |

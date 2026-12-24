@@ -151,13 +151,15 @@ workflow from the Actions tab.
 ## Installing on a phone
 
 ```bash
-adb install -r XMediaSaver-v1.3.0-release.apk
+adb install -r XMediaSaver-1.3.3-release.apk
 ```
 
 ## Version history
 
 | Version | Notes |
 |---|---|
+| 1.3.3 | Fix GIF animation encoding compatibility and improve GIF download reliability |
+| 1.3.2 | Add X GIF downloads and save them as GIF images |
 | 1.3.0 | Text-only tweet support; txt archive for every tweet; fix for short legacy tweet IDs |
 | 1.2.0 | Filenames now start with the tweet/article title |
 | 1.1.0 | R8-shrunk release; open files from history; top-bar overlap fix; article PDF layout rewrite |

@@ -90,7 +90,7 @@ internal class GifWriter(private val output: OutputStream) {
                 bits.write(prefix, codeSize)
                 if (nextCode < 4096) {
                     dictionary[key] = nextCode++
-                    if (nextCode == (1 shl codeSize) && codeSize < 12) codeSize++
+                    if (nextCode > (1 shl codeSize) && codeSize < 12) codeSize++
                 } else {
                     bits.write(clearCode, codeSize)
                     dictionary = HashMap(4096)
