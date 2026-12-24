@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -19,6 +20,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
+import com.madgag.gif.fmsware.AnimatedGifEncoder
 import java.io.File
 import java.io.OutputStream
 import kotlin.coroutines.coroutineContext
@@ -90,12 +92,16 @@ class MediaDownloader(
             if (!response.isSuccessful) error("下载失败：HTTP ${response.code}")
             val body = response.body ?: error("下载失败：空响应")
             val mime = normalizeMime(response.header("Content-Type"), item.url)
-            val ext = extensionFor(mime, item.url)
+            val gifSource = item.kind == MediaKind.GIF
+                && (mime == "image/gif" || item.url.substringBefore('?').endsWith(".gif", ignoreCase = true))
+            val finalMime = if (item.kind == MediaKind.GIF && !gifSource) "image/gif" else mime
+            val ext = if (item.kind == MediaKind.GIF) "gif" else extensionFor(mime, item.url)
             val displayName = buildDisplayName(tweet, index, ext)
-            val isVideo = item.kind != MediaKind.PHOTO
+            val isImage = item.kind == MediaKind.PHOTO || item.kind == MediaKind.GIF
+            val isVideo = !isImage
 
             // 同名文件已存在：跳过重复下载，直接复用
-            findExisting(item, displayName, mime)?.let { existing ->
+            findExisting(item, displayName, finalMime)?.let { existing ->
                 onCopy(existing.sizeBytes, existing.sizeBytes)
                 return existing
             }
@@ -105,7 +111,7 @@ class MediaDownloader(
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.MIME_TYPE, finalMime)
                     put(
                         MediaStore.MediaColumns.RELATIVE_PATH,
                         if (isVideo) RELATIVE_VIDEO_PATH else RELATIVE_IMAGE_PATH,
@@ -122,7 +128,16 @@ class MediaDownloader(
                     ?: error("无法创建媒体文件（存储空间不足？）")
                 try {
                     resolver.openOutputStream(uri, "w")?.use { out ->
-                        copyWithProgress(body, out, length, onCopy)
+                        if (item.kind == MediaKind.GIF && !gifSource) {
+                            val mp4 = downloadToTemp(body, length, onCopy)
+                            try {
+                                encodeGif(mp4, out)
+                            } finally {
+                                mp4.delete()
+                            }
+                        } else {
+                            copyWithProgress(body, out, length, onCopy)
+                        }
                     } ?: error("无法打开输出流")
                     values.clear()
                     values.put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -131,19 +146,35 @@ class MediaDownloader(
                     runCatching { resolver.delete(uri, null, null) }
                     throw e
                 }
-                SavedFile(displayName, uri.toString(), mime, item.kind, querySize(uri), false)
+                SavedFile(displayName, uri.toString(), finalMime, item.kind, querySize(uri), false)
             } else {
                 // API 26-28：应用外部私有目录 + MediaScanner 收录
                 val dirType = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
                 val parent = File(context.getExternalFilesDir(dirType), "XMediaSaver")
                 parent.mkdirs()
                 val target = File(parent, displayName)
-                target.outputStream().use { out -> copyWithProgress(body, out, length, onCopy) }
+                try {
+                    target.outputStream().use { out ->
+                        if (item.kind == MediaKind.GIF && !gifSource) {
+                            val mp4 = downloadToTemp(body, length, onCopy)
+                            try {
+                                encodeGif(mp4, out)
+                            } finally {
+                                mp4.delete()
+                            }
+                        } else {
+                            copyWithProgress(body, out, length, onCopy)
+                        }
+                    }
+                } catch (e: Exception) {
+                    target.delete()
+                    throw e
+                }
                 MediaScannerConnection.scanFile(
-                    context, arrayOf(target.absolutePath), arrayOf(mime), null,
+                    context, arrayOf(target.absolutePath), arrayOf(finalMime), null,
                 )
                 SavedFile(
-                    displayName, Uri.fromFile(target).toString(), mime, item.kind, target.length(), false,
+                    displayName, Uri.fromFile(target).toString(), finalMime, item.kind, target.length(), false,
                 )
             }
         } finally {
@@ -169,6 +200,76 @@ class MediaDownloader(
             onCopy(copied, length)
         }
         out.flush()
+        if (length != null && copied != length) {
+            error("下载不完整：预期 $length 字节，实际 $copied 字节")
+        }
+    }
+
+    private suspend fun downloadToTemp(
+        body: ResponseBody,
+        length: Long?,
+        onCopy: (Long, Long?) -> Unit,
+    ): File {
+        val mp4 = File.createTempFile("xmedia_gif_", ".mp4", context.cacheDir)
+        try {
+            mp4.outputStream().use { out -> copyWithProgress(body, out, length, onCopy) }
+        } catch (e: Exception) {
+            mp4.delete()
+            throw e
+        }
+        return mp4
+    }
+
+    private suspend fun encodeGif(mp4: File, out: OutputStream) = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(mp4.absolutePath)
+            val durationUs = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION,
+            )?.toLongOrNull()?.times(1000) ?: 0L
+            val width = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH,
+            )?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT,
+            )?.toIntOrNull() ?: 0
+            if (durationUs <= 0L || width <= 0 || height <= 0) {
+                error("无法解码 GIF 动图视频")
+            }
+
+            val scale = minOf(1.0, 480.0 / maxOf(width, height).toDouble())
+            val encoder = AnimatedGifEncoder()
+            encoder.start(out)
+            encoder.setRepeat(0)
+            encoder.setQuality(10)
+
+            val targetFrameCount = minOf(150, maxOf(1, ((durationUs / 1000L) / 100L).toInt()))
+            val intervalUs = durationUs / targetFrameCount
+            val delayMs = maxOf(20, ((intervalUs / 1000L)).toInt())
+            encoder.setDelay(delayMs)
+
+            repeat(targetFrameCount) { index ->
+                coroutineContext.ensureActive()
+                val frame = retriever.getFrameAtTime(index * intervalUs)
+                    ?: return@repeat
+                val scaledWidth = maxOf(1, (width * scale).toInt())
+                val scaledHeight = maxOf(1, (height * scale).toInt())
+                val scaled = if (scaledWidth == width && scaledHeight == height) {
+                    frame
+                } else {
+                    android.graphics.Bitmap.createScaledBitmap(frame, scaledWidth, scaledHeight, true)
+                        .also { if (it !== frame) frame.recycle() }
+                }
+                encoder.addFrame(scaled)
+                if (scaled !== frame) scaled.recycle()
+                else frame.recycle()
+            }
+            encoder.finish()
+        } catch (e: Exception) {
+            throw e
+        } finally {
+            retriever.release()
+        }
     }
 
     private fun findExisting(
@@ -176,7 +277,8 @@ class MediaDownloader(
         displayName: String,
         mime: String,
     ): SavedFile? {
-        val isVideo = item.kind != MediaKind.PHOTO
+        val isImage = item.kind == MediaKind.PHOTO || item.kind == MediaKind.GIF
+        val isVideo = !isImage
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val collection = if (isVideo) {
                 MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)

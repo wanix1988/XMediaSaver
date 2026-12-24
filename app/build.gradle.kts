@@ -14,8 +14,8 @@ android {
         applicationId = "com.wenix.xmediasaver"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.3.1"
+        versionCode = 6
+        versionName = "1.3.2"
     }
 
     // 签名信息从 keystore.properties（已 gitignore，仅本机）读取，
@@ -97,4 +97,5 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.madgag:animated-gif-lib:1.4")
 }

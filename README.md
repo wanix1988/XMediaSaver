@@ -8,9 +8,10 @@ No login, no ads, no third-party SDKs. Requests only the INTERNET permission.
 
 ## Features
 
-- **Tweet media downloads** — videos (incl. GIFs) and multi-image posts, written
+- **Tweet media downloads** — videos, complete GIF animations, and multi-image posts, written
   straight into the system gallery
   - Videos → `Movies/XMediaSaver/`
+  - X GIF animations are decoded and saved as real `.gif` image files
   - Photos → `Pictures/XMediaSaver/`
 - **Tweet txt archive** — every tweet (including text-only ones) is exported to a
   txt file recording the author, posting time, tweet URL, media manifest, and full

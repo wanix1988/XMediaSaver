@@ -84,7 +84,9 @@ class TweetResolver(private val client: OkHttpClient) {
             val url = bestMp4(v.optJSONArray("formats"), v.optString("url"))
             if (url.isNotBlank()) {
                 media += MediaItem(
-                    kind = if (v.optString("type") == "gif") MediaKind.GIF else MediaKind.VIDEO,
+                    kind = if (v.optString("type").equals("gif", ignoreCase = true) ||
+                        v.optString("type").equals("animated_gif", ignoreCase = true)
+                    ) MediaKind.GIF else MediaKind.VIDEO,
                     url = url,
                     thumbUrl = v.optString("thumbnail_url").ifBlank { null },
                     width = v.optInt("width", 0).takeIf { it > 0 },

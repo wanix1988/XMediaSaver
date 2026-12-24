@@ -416,6 +416,7 @@ private fun DoneScreen(s: MainViewModel.UiState.Done, viewModel: MainViewModel, 
                         val label = when {
                             file.mimeType == "text/plain" -> "📄 文本存档"
                             file.kind == MediaKind.PHOTO -> "🖼 图片"
+                            file.kind == MediaKind.GIF -> "🎞 GIF 动图"
                             else -> "🎬 视频"
                         }
                         Text(label, fontSize = 14.sp)
