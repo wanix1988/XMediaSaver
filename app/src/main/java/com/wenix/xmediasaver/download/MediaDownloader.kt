@@ -108,66 +108,79 @@ class MediaDownloader(
             val length = body.contentLength().takeIf { it > 0 }
 
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, finalMime)
-                    put(
-                        MediaStore.MediaColumns.RELATIVE_PATH,
-                        if (isVideo) RELATIVE_VIDEO_PATH else RELATIVE_IMAGE_PATH,
-                    )
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                val collection = if (isVideo) {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                } else {
-                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                }
                 val resolver = context.contentResolver
-                val uri = resolver.insert(collection, values)
-                    ?: error("无法创建媒体文件（存储空间不足？）")
+                val wantsGifTranscode = item.kind == MediaKind.GIF && !gifSource
+                // 先把 MP4 下载到临时文件（转码源，或转码失败时的降级产物）
+                val mp4File = if (wantsGifTranscode) downloadToTemp(body, length, onCopy) else null
                 try {
-                    resolver.openOutputStream(uri, "w")?.use { out ->
-                        if (item.kind == MediaKind.GIF && !gifSource) {
-                            val mp4 = downloadToTemp(body, length, onCopy)
-                            try {
-                                encodeGif(mp4, out)
-                            } finally {
-                                mp4.delete()
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, finalMime)
+                        put(
+                            MediaStore.MediaColumns.RELATIVE_PATH,
+                            if (isVideo) RELATIVE_VIDEO_PATH else RELATIVE_IMAGE_PATH,
+                        )
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val collection = if (isVideo) {
+                        MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    } else {
+                        MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    }
+                    val uri = resolver.insert(collection, values)
+                        ?: error("无法创建媒体文件（存储空间不足？）")
+                    try {
+                        resolver.openOutputStream(uri, "w")?.use { out ->
+                            if (mp4File != null) {
+                                encodeGif(mp4File, out)
+                            } else {
+                                copyWithProgress(body, out, length, onCopy)
                             }
-                        } else {
-                            copyWithProgress(body, out, length, onCopy)
-                        }
-                    } ?: error("无法打开输出流")
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
+                        } ?: error("无法打开输出流")
+                        values.clear()
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                    } catch (e: Exception) {
+                        runCatching { resolver.delete(uri, null, null) }
+                        throw e
+                    }
+                    SavedFile(displayName, uri.toString(), finalMime, item.kind, querySize(uri), false)
                 } catch (e: Exception) {
-                    runCatching { resolver.delete(uri, null, null) }
-                    throw e
+                    if (mp4File != null) {
+                        // GIF 转码失败：降级保存原始 MP4，保证用户拿到可播放的动图
+                        android.util.Log.w("XMediaResolver", "GIF 转码失败，降级保存 MP4", e)
+                        saveFallbackMp4(displayName, mp4File, item)
+                    } else {
+                        throw e
+                    }
+                } finally {
+                    mp4File?.delete()
                 }
-                SavedFile(displayName, uri.toString(), finalMime, item.kind, querySize(uri), false)
             } else {
                 // API 26-28：应用外部私有目录 + MediaScanner 收录
                 val dirType = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
                 val parent = File(context.getExternalFilesDir(dirType), "XMediaSaver")
                 parent.mkdirs()
+                val wantsGifTranscode = item.kind == MediaKind.GIF && !gifSource
+                val mp4File = if (wantsGifTranscode) downloadToTemp(body, length, onCopy) else null
                 val target = File(parent, displayName)
                 try {
                     target.outputStream().use { out ->
-                        if (item.kind == MediaKind.GIF && !gifSource) {
-                            val mp4 = downloadToTemp(body, length, onCopy)
-                            try {
-                                encodeGif(mp4, out)
-                            } finally {
-                                mp4.delete()
-                            }
+                        if (mp4File != null) {
+                            encodeGif(mp4File, out)
                         } else {
                             copyWithProgress(body, out, length, onCopy)
                         }
                     }
                 } catch (e: Exception) {
                     target.delete()
+                    if (mp4File != null) {
+                        android.util.Log.w("XMediaResolver", "GIF 转码失败，降级保存 MP4", e)
+                        return saveFallbackMp4Legacy(displayName, mp4File, item)
+                    }
                     throw e
+                } finally {
+                    mp4File?.delete()
                 }
                 MediaScannerConnection.scanFile(
                     context, arrayOf(target.absolutePath), arrayOf(finalMime), null,
@@ -219,10 +232,61 @@ class MediaDownloader(
         return mp4
     }
 
+    /** GIF 转码失败后的降级：把临时 MP4 保存为普通视频（API 29+，MediaStore） */
+    private fun saveFallbackMp4(gifDisplayName: String, mp4: File, item: MediaItem): SavedFile {
+        val videoName = gifDisplayName.removeSuffix(".gif") + ".mp4"
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, videoName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, RELATIVE_VIDEO_PATH)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val resolver = context.contentResolver
+        val uri = resolver.insert(collection, values) ?: error("降级保存 MP4 失败")
+        try {
+            resolver.openOutputStream(uri, "w")?.use { out ->
+                mp4.inputStream().use { it.copyTo(out) }
+            } ?: error("无法打开输出流")
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
+        return SavedFile(videoName, uri.toString(), "video/mp4", item.kind, querySize(uri), false)
+    }
+
+    /** 同上，API 26-28 兜底路径 */
+    private fun saveFallbackMp4Legacy(gifDisplayName: String, mp4: File, item: MediaItem): SavedFile {
+        val videoName = gifDisplayName.removeSuffix(".gif") + ".mp4"
+        val parent = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "XMediaSaver")
+        parent.mkdirs()
+        val target = File(parent, videoName)
+        mp4.inputStream().use { input -> target.outputStream().use { input.copyTo(it) } }
+        MediaScannerConnection.scanFile(
+            context, arrayOf(target.absolutePath), arrayOf("video/mp4"), null,
+        )
+        return SavedFile(
+            videoName, Uri.fromFile(target).toString(), "video/mp4", item.kind, target.length(), false,
+        )
+    }
+
     private suspend fun encodeGif(mp4: File, out: OutputStream) = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(mp4.absolutePath)
+            // 路径式 setDataSource 在部分机型（如 vivo）上对应用私有目录文件
+            // 会静默解析失败（所有 extractMetadata/getFrameAtTime 返回 null），
+            // 文件描述符方式更可靠，先试 fd 再退回路径。
+            try {
+                mp4.inputStream().use { fis ->
+                    retriever.setDataSource(fis.fd)
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("XMediaResolver", "setDataSource(fd) failed, fallback to path", e)
+                retriever.setDataSource(mp4.absolutePath)
+            }
             val durationMs = retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_DURATION,
             )?.toLongOrNull() ?: 0L
