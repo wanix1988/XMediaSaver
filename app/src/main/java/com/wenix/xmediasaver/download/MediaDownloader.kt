@@ -20,7 +20,6 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.ResponseBody
-import com.madgag.gif.fmsware.AnimatedGifEncoder
 import java.io.File
 import java.io.OutputStream
 import kotlin.coroutines.coroutineContext
@@ -238,35 +237,32 @@ class MediaDownloader(
             }
 
             val scale = minOf(1.0, 480.0 / maxOf(width, height).toDouble())
-            val encoder = AnimatedGifEncoder()
-            encoder.start(out)
-            encoder.setRepeat(0)
-            encoder.setQuality(10)
-
             val targetFrameCount = minOf(150, maxOf(1, ((durationUs / 1000L) / 100L).toInt()))
             val intervalUs = durationUs / targetFrameCount
             val delayMs = maxOf(20, ((intervalUs / 1000L)).toInt())
-            encoder.setDelay(delayMs)
+            val scaledWidth = maxOf(1, (width * scale).toInt())
+            val scaledHeight = maxOf(1, (height * scale).toInt())
+            val encoder = GifWriter(out)
+            encoder.start(scaledWidth, scaledHeight)
+            var frameCount = 0
 
             repeat(targetFrameCount) { index ->
                 coroutineContext.ensureActive()
                 val frame = retriever.getFrameAtTime(index * intervalUs)
                     ?: return@repeat
-                val scaledWidth = maxOf(1, (width * scale).toInt())
-                val scaledHeight = maxOf(1, (height * scale).toInt())
                 val scaled = if (scaledWidth == width && scaledHeight == height) {
                     frame
                 } else {
                     android.graphics.Bitmap.createScaledBitmap(frame, scaledWidth, scaledHeight, true)
                         .also { if (it !== frame) frame.recycle() }
                 }
-                encoder.addFrame(scaled)
+                encoder.addFrame(scaled, delayMs)
+                frameCount++
                 if (scaled !== frame) scaled.recycle()
                 else frame.recycle()
             }
+            if (frameCount == 0) error("GIF 动图没有可编码的视频帧")
             encoder.finish()
-        } catch (e: Exception) {
-            throw e
         } finally {
             retriever.release()
         }
